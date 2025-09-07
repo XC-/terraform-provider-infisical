@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 	infisical "terraform-provider-infisical/internal/client"
 	"terraform-provider-infisical/internal/crypto"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/hashicorp/go-uuid"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -47,10 +49,18 @@ type secretResourceModel struct {
 	Name           types.String    `tfsdk:"name"`
 	SecretReminder *SecretReminder `tfsdk:"secret_reminder"`
 	Value          types.String    `tfsdk:"value"`
+	ValueWo        types.String    `tfsdk:"value_wo"`
+	ValueWoVersion types.String    `tfsdk:"value_wo_version"`
 	WorkspaceId    types.String    `tfsdk:"workspace_id"`
 	LastUpdated    types.String    `tfsdk:"last_updated"`
 	Tags           types.List      `tfsdk:"tag_ids"`
 	ID             types.String    `tfsdk:"id"`
+}
+
+func logToFile(message string) {
+	file, _ := os.OpenFile("/home/xc-/projects/infisical-test/provider.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	defer file.Close()
+	file.WriteString(message)
 }
 
 // Metadata returns the resource type name.
@@ -82,9 +92,42 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"value": schema.StringAttribute{
 				Description: "The value of the secret",
-				Required:    true,
+				Required:    false,
+				Optional:    true,
 				Computed:    false,
 				Sensitive:   true,
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.Expressions{
+						path.MatchRoot("value_wo"),
+					}...),
+				},
+			},
+			"value_wo": schema.StringAttribute{
+				Description: "The value of the secret without storing it in the state",
+				Required:    false,
+				Optional:    true,
+				Computed:    false,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.Expressions{
+						path.MatchRoot("value"),
+					}...),
+					stringvalidator.AlsoRequires(path.Expressions{
+						path.MatchRoot("value_wo_version"),
+					}...),
+				},
+			},
+			"value_wo_version": schema.StringAttribute{
+				Description: "The version of the secret without storing it in the state",
+				Required:    false,
+				Optional:    true,
+				Computed:    false,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.Expressions{
+						path.MatchRoot("value_wo"),
+					}...),
+				},
 			},
 			"workspace_id": schema.StringAttribute{
 				Description:   "The Infisical project ID (Required for Machine Identity auth, and service tokens with multiple scopes)",
@@ -222,7 +265,6 @@ func (r *secretResource) Create(ctx context.Context, req resource.CreateRequest,
 			return
 		}
 
-		// encrypt value
 		encryptedValue, err := crypto.EncryptSymmetric([]byte(plan.Value.ValueString()), plainTextWorkspaceKey)
 		if err != nil {
 			resp.Diagnostics.AddError(
@@ -270,7 +312,19 @@ func (r *secretResource) Create(ctx context.Context, req resource.CreateRequest,
 			secretReminderNote = plan.SecretReminder.Note.ValueString()
 			secretReminderRepeatDays = plan.SecretReminder.RepeatDays.ValueInt64()
 		}
+		secretValue := plan.Value
 
+		if plan.ValueWoVersion.ValueStringPointer() != nil {
+			req.Config.GetAttribute(ctx, path.Root("value_wo"), &secretValue)
+		}
+
+		logToFile(
+			fmt.Sprintf(
+				"In Create() Value_wo_version: %v, ValueWo: %v\n",
+				plan.ValueWoVersion.ValueStringPointer(),
+				secretValue,
+			),
+		)
 		secret, err := r.client.CreateRawSecretsV3(infisical.CreateRawSecretV3Request{
 			Environment:              plan.EnvSlug.ValueString(),
 			WorkspaceID:              plan.WorkspaceId.ValueString(),
@@ -279,7 +333,7 @@ func (r *secretResource) Create(ctx context.Context, req resource.CreateRequest,
 			SecretReminderNote:       secretReminderNote,
 			SecretReminderRepeatDays: secretReminderRepeatDays,
 			SecretKey:                plan.Name.ValueString(),
-			SecretValue:              plan.Value.ValueString(),
+			SecretValue:              secretValue.ValueString(),
 			TagIDs:                   secretTagIds,
 		})
 
@@ -481,8 +535,15 @@ func (r *secretResource) Read(ctx context.Context, req resource.ReadRequest, res
 			return
 		}
 
+		logToFile(fmt.Sprintf("In Read() Value: %v, ValueWo: %v\n", state.ValueWoVersion.ValueStringPointer(), state.ValueWo.ValueString()))
+
+		if state.ValueWoVersion.ValueStringPointer() == nil {
+			state.Value = types.StringValue(response.Secret.SecretValue)
+		} else {
+			state.Value = types.StringNull()
+		}
+
 		state.Name = types.StringValue(response.Secret.SecretKey)
-		state.Value = types.StringValue(response.Secret.SecretValue)
 		state.ID = types.StringValue(response.Secret.ID)
 	} else {
 		resp.Diagnostics.AddError(
@@ -620,6 +681,14 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 		plan.WorkspaceId = types.StringValue(serviceTokenDetails.Workspace)
 
 	} else if r.client.Config.IsMachineIdentityAuth {
+		secretValue := plan.Value
+
+		if plan.ValueWoVersion.ValueStringPointer() != nil {
+			req.Config.GetAttribute(ctx, path.Root("value_wo"), &secretValue)
+		}
+
+		logToFile(fmt.Sprintf("Value: %v, ValueWo: %v\n", plan.Value.ValueString(), secretValue))
+
 		err := r.client.UpdateRawSecretV3(infisical.UpdateRawSecretByNameV3Request{
 			Environment:              plan.EnvSlug.ValueString(),
 			WorkspaceID:              plan.WorkspaceId.ValueString(),
@@ -627,7 +696,7 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 			TagIDs:                   secretTagIds,
 			SecretPath:               plan.FolderPath.ValueString(),
 			SecretName:               plan.Name.ValueString(),
-			SecretValue:              plan.Value.ValueString(),
+			SecretValue:              secretValue.ValueString(),
 			SecretReminderNote:       secretReminderNote,
 			SecretReminderRepeatDays: secretReminderRepeatDays,
 		})
@@ -653,6 +722,7 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
+	logToFile(fmt.Sprintf(">>> Value: %v, ValueWo: %v\n", plan.Value.ValueString(), plan.ValueWo.ValueString()))
 
 	diags = resp.State.Set(ctx, plan)
 	resp.Diagnostics.Append(diags...)
